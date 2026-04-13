@@ -14,6 +14,7 @@ from core import llm, searcher, prompts
 
 # ── Phase 0: 领域识别与维度规划 ────────────────────────────────
 
+
 def phase0_identify_domain(name: str) -> dict:
     """快速搜索人物基本信息，判定领域并选择采集维度。"""
     info = searcher.search_and_format(f"{name} 简介 领域 职业 代表成就", max_results=5)
@@ -32,14 +33,19 @@ def phase0_identify_domain(name: str) -> dict:
         return {
             "domain_tags": ["通用"],
             "dimensions": [
-                "著作与核心观点", "访谈与对话", "社交媒体金句",
-                "批评与争议", "重大决策与转折点", "人生时间线",
+                "著作与核心观点",
+                "访谈与对话",
+                "社交媒体金句",
+                "批评与争议",
+                "重大决策与转折点",
+                "人生时间线",
             ],
             "reason": "领域识别失败，使用默认维度",
         }
 
 
 # ── Phase 1: 多维度并行采集 ────────────────────────────────────
+
 
 def _collect_one(name: str, dimension: str) -> dict:
     """单维度采集 + LLM 摘要"""
@@ -48,22 +54,40 @@ def _collect_one(name: str, dimension: str) -> dict:
     raw_results = searcher.search_and_format(query)
     summary = llm.chat(
         prompts.PHASE1_SYSTEM,
-        prompts.PHASE1_USER.format(name=name, dimension=dimension, search_results=raw_results),
+        prompts.PHASE1_USER.format(
+            name=name, dimension=dimension, search_results=raw_results
+        ),
     )
     return {"dimension": dimension, "summary": summary}
 
 
-def phase1_collect(name: str, dimensions: list[str], max_workers: int = 4) -> list[dict]:
-    """并行采集所有维度。"""
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_collect_one, name, d): d for d in dimensions}
-        results = []
-        for f in futures:
-            results.append(f.result())
+def phase1_collect(name: str, dimensions: list[str], progress_cb=None) -> list[dict]:
+    """串行采集所有维度，每次间隔 2 秒，避免免费 API 限流。"""
+    import time
+
+    results = []
+    fail_count = 0
+    for i, d in enumerate(dimensions):
+        if progress_cb:
+            progress_cb("Phase 1", f"采集中 ({i+1}/{len(dimensions)}): {d}")
+        result = _collect_one(name, d)
+        # 检测空响应
+        if result["summary"].startswith("[LLM"):
+            fail_count += 1
+            if progress_cb:
+                progress_cb("Phase 1", f"⚠️ {d} 采集失败: {result['summary']}")
+        results.append(result)
+        time.sleep(2)
+    if progress_cb:
+        progress_cb(
+            "Phase 1",
+            f"采集完成（成功 {len(dimensions)-fail_count}/{len(dimensions)}）",
+        )
     return results
 
 
 # ── Phase 2: 框架提炼 ─────────────────────────────────────────
+
 
 def phase2_extract(name: str, research: list[dict]) -> str:
     """将多维度调研合并，提炼认知框架。"""
@@ -79,7 +103,10 @@ def phase2_extract(name: str, research: list[dict]) -> str:
 
 # ── Phase 3: 生成 SKILL.md ────────────────────────────────────
 
-def phase3_generate(name: str, domain_tags: list[str], framework: str, template: str) -> str:
+
+def phase3_generate(
+    name: str, domain_tags: list[str], framework: str, template: str
+) -> str:
     """将提炼结果按模板组装为 SKILL.md。"""
     return llm.chat(
         prompts.PHASE3_SYSTEM,
@@ -95,6 +122,7 @@ def phase3_generate(name: str, domain_tags: list[str], framework: str, template:
 
 # ── Phase 4: 质量验证 ─────────────────────────────────────────
 
+
 def phase4_validate(name: str, skill_content: str) -> str:
     """用 3+1 个问题验证 SKILL 质量。"""
     return llm.chat(
@@ -105,6 +133,7 @@ def phase4_validate(name: str, skill_content: str) -> str:
 
 
 # ── 完整流水线 ────────────────────────────────────────────────
+
 
 def distill(name: str, template: str, progress_cb=None) -> dict:
     """
@@ -118,19 +147,24 @@ def distill(name: str, template: str, progress_cb=None) -> dict:
     Returns:
         {"skill_md": str, "validation": str, "domain_info": dict, "research": list}
     """
-    def _log(phase, detail):
+
+    def _log(phase, detail, data=None):
         if progress_cb:
-            progress_cb(phase, detail)
+            progress_cb(phase, detail, data)
 
     # Phase 0
     _log("Phase 0", "识别领域，规划采集维度…")
     domain_info = phase0_identify_domain(name)
     dimensions = domain_info["dimensions"]
-    _log("Phase 0", f"领域：{domain_info['domain_tags']}，维度：{dimensions}")
+    _log(
+        "Phase 0",
+        f"领域：{domain_info['domain_tags']}，维度：{len(dimensions)} 个",
+        domain_info,
+    )
 
     # Phase 1
     _log("Phase 1", f"并行采集 {len(dimensions)} 个维度…")
-    research = phase1_collect(name, dimensions)
+    research = phase1_collect(name, dimensions, progress_cb=progress_cb)
     _log("Phase 1", "采集完成")
 
     # Phase 2
